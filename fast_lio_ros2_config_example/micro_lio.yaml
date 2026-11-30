@@ -1,0 +1,48 @@
+/**:
+    ros__parameters:
+        feature_extract_enable: true
+        point_filter_num: 1              # Micro LIO has lower resolution, use 1 for no downsampling
+        max_iteration: 3
+        filter_size_surf: 0.01
+        filter_size_map: 0.05
+        cube_side_length: 1000.0
+        runtime_pos_log_enable: false
+        map_file_path: "./test.pcd"
+
+        common:
+            lid_topic:  "/points"              # Micro LIO publishes points on /points topic
+            imu_topic:  "/imu/data"            # Micro LIO publishes IMU on /imu/data topic
+            time_sync_en: false                # Micro LIO handles time internally
+            time_offset_lidar_to_imu: 0.0      # Adjust if needed based on calibration
+
+        preprocess:
+            lidar_type: 0                      # 3 for DEFAULT (standard PointCloud2)
+            scan_line: 42                      # Micro LIO: 42 lines
+            scan_rate: 15                      # Micro LIO operates at ~15 Hz
+            timestamp_unit: 3                  # Micro LIO uses seconds in timestamp
+            blind: 0.01                         # Blind zone distance in meters
+
+        mapping:
+            acc_cov: 0.5
+            gyr_cov: 0.5
+            b_acc_cov: 0.0001
+            b_gyr_cov: 0.0001
+            fov_degree: 55.0
+            det_range: 10.0
+
+            extrinsic_est_en: true
+            extrinsic_T: [0.0, -0.005463, 0.0]
+            extrinsic_R: [1.0, 0.0, 0.0,
+                        0.0, 1.0, 0.0,
+                        0.0, 0.0, 1.0]
+
+        publish:
+            path_en:  true
+            scan_publish_en:  true            # Publish point cloud in body frame
+            dense_publish_en: true            # Publish dense point cloud
+            scan_bodyframe_pub_en: true       # Output scans in IMU-body-frame
+
+        pcd_save:
+            pcd_save_en: false
+            interval: -1                       # Save all frames in one file
+                                              # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.

@@ -9,6 +9,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -20,12 +21,12 @@
 #include "std_srvs/srv/set_bool.hpp"
 
 #include "mcu_clock.hpp"
+#include "raw_converter.hpp"
+#include "usb_protocol.hpp"
 
 namespace
 {
 constexpr std::size_t kHeaderSize = 24U;
-constexpr std::size_t kImuPayloadSize = 28U;
-constexpr std::size_t kRawPayloadSize = 14842U;
 constexpr std::size_t kPointCloudPayloadSize = 18144U;
 constexpr std::size_t kPointCount = 54U * 42U;
 constexpr std::size_t kWirePointSize = 8U;
@@ -60,6 +61,19 @@ std::int16_t readI16(const std::vector<std::uint8_t> &data, std::size_t offset)
   return static_cast<std::int16_t>(signed_value);
 }
 
+std::uint16_t readPointU16(const std::uint8_t *data)
+{
+  return static_cast<std::uint16_t>(
+    static_cast<std::uint16_t>(data[0]) | (static_cast<std::uint16_t>(data[1]) << 8U));
+}
+
+std::int16_t readPointI16(const std::uint8_t *data)
+{
+  const std::uint16_t value = readPointU16(data);
+  return static_cast<std::int16_t>(
+    value <= 0x7FFFU ? static_cast<std::int32_t>(value) : static_cast<std::int32_t>(value) - 0x10000);
+}
+
 float readFloat32(const std::vector<std::uint8_t> &data, std::size_t offset)
 {
   const std::uint32_t bits = readU32(data, offset);
@@ -79,20 +93,6 @@ void writeFloat32LE(std::vector<std::uint8_t> &data, std::size_t offset, float v
   data[offset + 3U] = static_cast<std::uint8_t>((bits >> 24U) & 0xFFU);
 }
 
-std::size_t expectedPayloadSize(std::uint8_t type)
-{
-  switch(type)
-  {
-    case kTypeImu:
-      return kImuPayloadSize;
-    case kTypeRaw:
-      return kRawPayloadSize;
-    case kTypePointCloud:
-      return kPointCloudPayloadSize;
-    default:
-      return 0U;
-  }
-}
 }  // namespace
 
 class MicroLioDriver final : public rclcpp::Node
@@ -106,6 +106,7 @@ public:
     frame_id_ = declare_parameter<std::string>("frame_id", "mlio_laser_link");
     imu_frame_id_ = declare_parameter<std::string>("imu_frame_id", "mlio_imu_link");
     tof_mode_ = declare_parameter<std::string>("tof_mode", "pointcloud");
+    const auto calibration_file = declare_parameter<std::string>("calibration_file", "");
     const bool diagnostics = declare_parameter<bool>("diagnostics", false);
     if((baud_rate <= 0) || (baud_rate > std::numeric_limits<std::uint32_t>::max()))
     {
@@ -115,7 +116,10 @@ public:
     {
       throw std::invalid_argument("tof_mode must be 'raw' or 'pointcloud'");
     }
-
+    if(!calibration_file.empty())
+    {
+      raw_converter_.initialize(calibration_file);
+    }
     baud_rate_ = static_cast<std::uint32_t>(baud_rate);
     auto sensor_qos = rclcpp::SensorDataQoS();
     sensor_qos.reliable();
@@ -144,36 +148,50 @@ public:
       tof_mode_.c_str());
   }
 
-private:
-  bool sendModeCommand()
+  void stopStreaming()
   {
-    if((!serial_port_) || (!serial_port_->isOpen()))
-    {
-      return false;
-    }
-
-    const std::uint8_t mode_byte = (tof_mode_ == "raw") ? 0x01U : 0x00U;
-    const std::vector<std::uint8_t> command{'M', 'L', 'I', 'O', 0x82U, mode_byte};
+    stopping_ = true;
     try
     {
-      if(serial_port_->write(command) != command.size())
-      {
-        disconnectSerial();
-        return false;
-      }
-      return true;
+      (void)sendCommand(0xa1U);
     }
     catch(const std::exception &error)
     {
-      RCLCPP_WARN(get_logger(), "Failed to write ToF mode command: %s", error.what());
-      disconnectSerial();
-      return false;
+      throw std::runtime_error(std::string("Failed to stop firmware output: ") + error.what());
     }
+    RCLCPP_INFO(get_logger(), "Firmware confirmed output stopped");
+  }
+
+private:
+  std::vector<std::uint8_t> sendCommand(std::uint8_t address, std::uint8_t argument = 0U)
+  {
+    if((!serial_port_) || (!serial_port_->isOpen()))
+      throw std::runtime_error("Serial device is disconnected");
+    const auto command = usb_protocol::command(address, argument);
+    response_received_ = false;
+    waiting_for_response_ = true;
+    expected_address_ = address;
+    expected_argument_ = address < 0xa0U ? argument : 0U;
+    if(serial_port_->write(command) != command.size())
+      throw std::runtime_error("Short serial command write");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while(!response_received_)
+    {
+      pollSerial();
+      if(!response_received_ && std::chrono::steady_clock::now() >= deadline)
+        throw std::runtime_error("Timed out waiting for firmware command response");
+      if(!response_received_)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    waiting_for_response_ = false;
+    if(command_response_[1] != 0U)
+      throw std::runtime_error("Firmware rejected command " + std::to_string(address) +
+        " (status " + std::to_string(command_response_[1]) + ")");
+    return command_response_;
   }
 
   void connectSerial()
   {
-    last_connect_attempt_ = std::chrono::steady_clock::now();
     try
     {
       auto port = std::make_unique<serial::Serial>(
@@ -181,18 +199,22 @@ private:
       serial_port_ = std::move(port);
       receive_buffer_.clear();
       mcu_clock_.reset();
-      if(!sendModeCommand())
+      if(!raw_converter_.initialized())
       {
-        disconnectSerial();
-        return;
+        const auto response = sendCommand(0x83U, 0x01U);
+        if(response.size() != 3U + RAW2PCD_CALIB_SIZE)
+          throw std::runtime_error("Firmware returned an invalid calibration response");
+        raw_converter_.initialize(response.data() + 3U, RAW2PCD_CALIB_SIZE);
+        RCLCPP_INFO(get_logger(), "Loaded calibration from connected sensor");
       }
+      (void)sendCommand(0x82U, tof_mode_ == "raw" ? 0x01U : 0x00U);
+      (void)sendCommand(0xa0U);
       RCLCPP_INFO(get_logger(), "Connected to %s", port_name_.c_str());
     }
     catch(const std::exception &error)
     {
       disconnectSerial();
-      RCLCPP_WARN(
-        get_logger(), "Cannot open %s: %s; retrying", port_name_.c_str(), error.what());
+      throw std::runtime_error("Cannot initialize " + port_name_ + ": " + error.what());
     }
   }
 
@@ -222,21 +244,19 @@ private:
     std::shared_ptr<std_srvs::srv::SetBool::Response> response)
   {
     const std::string requested_mode = request->data ? "pointcloud" : "raw";
-    const std::string previous_mode = tof_mode_;
-    tof_mode_ = requested_mode;
-    if(!sendModeCommand())
+    if(requested_mode == "raw" && !raw_converter_.initialized())
     {
-      tof_mode_ = previous_mode;
       response->success = false;
-      response->message = "Serial device is disconnected or mode command failed";
+      response->message = "Raw mode requires calibration from the connected sensor";
       return;
     }
-
+    (void)sendCommand(0x82U, requested_mode == "raw" ? 0x01U : 0x00U);
+    tof_mode_ = requested_mode;
     set_parameter(rclcpp::Parameter("tof_mode", tof_mode_));
     response->success = true;
     response->message = (request->data) ?
-      "Pointcloud mode command sent" :
-      "Raw ToF mode command sent; raw frames are not published";
+      "Pointcloud mode confirmed" :
+      "Raw ToF mode confirmed; raw frames will be converted to point clouds";
     RCLCPP_INFO(get_logger(), "%s", response->message.c_str());
   }
 
@@ -244,79 +264,64 @@ private:
   {
     if((!serial_port_) || (!serial_port_->isOpen()))
     {
-      const auto now = std::chrono::steady_clock::now();
-      if(now - last_connect_attempt_ >= std::chrono::seconds(1))
-      {
-        connectSerial();
-      }
-      return;
+      throw std::runtime_error("Serial device is disconnected");
     }
 
     try
     {
       const std::size_t available = serial_port_->available();
-      if(available == 0U)
+      if(available == 0U && !serial_port_->waitReadable())
       {
         return;
       }
-      const std::size_t read_size = std::min<std::size_t>(available, 4096U);
+      const std::size_t read_size = std::min<std::size_t>(std::max<std::size_t>(available, 1U), 4096U);
       std::vector<std::uint8_t> bytes(read_size);
       const std::size_t actual_size = serial_port_->read(bytes.data(), bytes.size());
+      if(actual_size == 0U)
+        throw std::runtime_error("Serial device became readable but returned no data");
       bytes.resize(actual_size);
       received_bytes_ += actual_size;
       receive_buffer_.insert(receive_buffer_.end(), bytes.begin(), bytes.end());
     }
     catch(const std::exception &error)
     {
-      RCLCPP_WARN(get_logger(), "Serial read failed: %s; reconnecting", error.what());
       disconnectSerial();
-      last_connect_attempt_ = std::chrono::steady_clock::now();
-      return;
+      throw std::runtime_error(std::string("Serial read failed: ") + error.what());
     }
     processReceiveBuffer();
   }
 
   void processReceiveBuffer()
   {
-    constexpr std::array<std::uint8_t, 4> magic{'M', 'L', 'I', 'O'};
     while(true)
     {
-      auto magic_position = std::search(
-        receive_buffer_.begin(), receive_buffer_.end(), magic.begin(), magic.end());
-      if(magic_position == receive_buffer_.end())
-      {
-        const std::size_t retain = std::min<std::size_t>(receive_buffer_.size(), magic.size() - 1U);
-        receive_buffer_.erase(
-          receive_buffer_.begin(), receive_buffer_.end() - static_cast<std::ptrdiff_t>(retain));
+      std::size_t packet_size = 0U;
+      const auto status = usb_protocol::next_frame(receive_buffer_, packet_size);
+      if(status == usb_protocol::FrameStatus::incomplete)
         return;
-      }
-      if(magic_position != receive_buffer_.begin())
-      {
-        receive_buffer_.erase(receive_buffer_.begin(), magic_position);
-      }
-      if(receive_buffer_.size() < kHeaderSize)
-      {
-        return;
-      }
-
-      const std::uint8_t version = receive_buffer_[4U];
-      const std::uint8_t type = receive_buffer_[5U];
-      const std::uint16_t payload_size = readU16(receive_buffer_, 6U);
-      const std::size_t expected_size = expectedPayloadSize(type);
-      if((version != 1U) || (expected_size == 0U) || (payload_size != expected_size))
+      if(status == usb_protocol::FrameStatus::invalid)
       {
         ++invalid_headers_;
-        receive_buffer_.erase(receive_buffer_.begin());
+        RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 5000, "Invalid USB packet header or CRC; resynchronizing");
         continue;
       }
-
-      const std::size_t packet_size = kHeaderSize + payload_size;
-      if(receive_buffer_.size() < packet_size)
+      const std::uint8_t type = receive_buffer_[5U];
+      const std::uint16_t payload_size = readU16(receive_buffer_, 6U);
+      if(type == usb_protocol::response_type)
       {
-        return;
+        const auto *payload = receive_buffer_.data() + kHeaderSize;
+        if(!waiting_for_response_ || response_received_ ||
+           payload[0] != expected_address_ || payload[2] != expected_argument_)
+          throw std::runtime_error("Unexpected firmware command response");
+        if((payload_size != 3U) &&
+           (payload[0] != 0x83U || payload[1] != 0U || payload[2] != 0x01U))
+          throw std::runtime_error("Malformed firmware command response");
+        command_response_.assign(payload, payload + payload_size);
+        response_received_ = true;
       }
-
-      processPacket(type, payload_size);
+      else if(!stopping_)
+        processPacket(type, payload_size);
       receive_buffer_.erase(
         receive_buffer_.begin(),
         receive_buffer_.begin() + static_cast<std::ptrdiff_t>(packet_size));
@@ -376,6 +381,10 @@ private:
     {
       RCLCPP_WARN(get_logger(), "Host clock jumped; resetting MCU clock mapping");
     }
+    else if(mapped.status == McuClock::Status::ClockGap)
+    {
+      RCLCPP_WARN(get_logger(), "MCU timestamp gap exceeds half a timer cycle; resetting clock mapping");
+    }
     if(mapped.timestamp_ns < 0)
     {
       RCLCPP_ERROR(get_logger(), "Mapped MCU timestamp precedes ROS epoch; dropping packet");
@@ -391,11 +400,27 @@ private:
     else if(type == kTypeRaw)
     {
       ++raw_packets_;
+      if(!raw_converter_.initialized())
+      {
+        RCLCPP_ERROR_THROTTLE(
+          get_logger(), *get_clock(), 5000,
+          "Cannot convert raw frames without calibration from the connected sensor");
+        return;
+      }
+      const auto status = raw_converter_.convert(receive_buffer_.data() + kHeaderSize, payload_size);
+      if(status != RAW2PCD_OK)
+      {
+        RCLCPP_ERROR_THROTTLE(
+          get_logger(), *get_clock(), 5000, "Raw ToF conversion failed (status %d)",
+          static_cast<int>(status));
+        return;
+      }
+      publishPointCloud(raw_converter_.points().data(), raw_converter_.points().size(), stamp);
     }
     else if(type == kTypePointCloud)
     {
       ++pointcloud_packets_;
-      publishPointCloud(payload_size, stamp);
+      publishPointCloud(receive_buffer_.data() + kHeaderSize, payload_size, stamp);
     }
   }
 
@@ -467,7 +492,7 @@ private:
     ++imu_published_;
   }
 
-  void publishPointCloud(std::uint16_t payload_size, const rclcpp::Time &stamp)
+  void publishPointCloud(const std::uint8_t *payload, std::size_t payload_size, const rclcpp::Time &stamp)
   {
     if(payload_size != kPointCloudPayloadSize)
     {
@@ -502,12 +527,12 @@ private:
 
     for(std::size_t point = 0U; point < kPointCount; ++point)
     {
-      const std::size_t source = kHeaderSize + point * kWirePointSize;
+      const std::size_t source = point * kWirePointSize;
       const std::size_t destination = point * kRosPointSize;
-      const std::int16_t x_mm = readI16(receive_buffer_, source);
-      const std::int16_t y_mm = readI16(receive_buffer_, source + 2U);
-      const std::uint16_t z_mm = readU16(receive_buffer_, source + 4U);
-      const std::uint16_t amplitude = readU16(receive_buffer_, source + 6U);
+      const std::int16_t x_mm = readPointI16(payload + source);
+      const std::int16_t y_mm = readPointI16(payload + source + 2U);
+      const std::uint16_t z_mm = readPointU16(payload + source + 4U);
+      const std::uint16_t amplitude = readPointU16(payload + source + 6U);
       if(z_mm == 0U)
       {
         const float invalid = std::numeric_limits<float>::quiet_NaN();
@@ -536,8 +561,14 @@ private:
   std::uint32_t baud_rate_{115200U};
   std::unique_ptr<serial::Serial> serial_port_;
   std::vector<std::uint8_t> receive_buffer_;
+  std::vector<std::uint8_t> command_response_;
+  bool waiting_for_response_{false};
+  bool response_received_{false};
+  bool stopping_{false};
+  std::uint8_t expected_address_{0U};
+  std::uint8_t expected_argument_{0U};
   McuClock mcu_clock_;
-  std::chrono::steady_clock::time_point last_connect_attempt_{};
+  RawConverter raw_converter_;
   std::uint32_t last_imu_dropped_{0U};
   std::uint32_t last_tof_dropped_{0U};
   std::uint64_t received_bytes_{0U};
@@ -559,7 +590,9 @@ int main(int argc, char **argv)
   rclcpp::init(argc, argv);
   try
   {
-    rclcpp::spin(std::make_shared<MicroLioDriver>());
+    auto node = std::make_shared<MicroLioDriver>();
+    rclcpp::spin(node);
+    node->stopStreaming();
   }
   catch(const std::exception &error)
   {

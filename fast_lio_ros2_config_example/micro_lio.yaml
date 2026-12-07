@@ -31,7 +31,7 @@
             det_range: 10.0
 
             extrinsic_est_en: true
-            extrinsic_T: [0.0, -0.005463, 0.0]
+            extrinsic_T: [0.004216, -0.005643, 0.002885]
             extrinsic_R: [1.0, 0.0, 0.0,
                         0.0, 1.0, 0.0,
                         0.0, 0.0, 1.0]

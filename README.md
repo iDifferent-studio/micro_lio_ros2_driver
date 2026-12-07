@@ -60,7 +60,7 @@ are converted to point clouds rather than published directly.
 | `port` | `/dev/ttyACM0` | USB CDC device. |
 | `tof_mode` | `pointcloud` | `pointcloud` or `raw`. |
 | `calibration_file` | empty | Optional connected-sensor calibration file; empty fetches calibration via USB. |
-| `base_frame` | `mlio_link` | Parent frame for both static transforms. |
+| `base_frame` | `mlio_link` | ToF RX optical-axis frame and parent for both static transforms. |
 | `laser_frame` | `mlio_laser_link` | Point-cloud frame. |
 | `imu_frame` | `mlio_imu_link` | IMU frame. |
 | `imu_yaw` | `0` | IMU frame yaw relative to the base frame, in radians. |
@@ -81,6 +81,11 @@ are converted to point clouds rather than published directly.
 them, run the node directly with `--ros-args -p`, for example
 `-p diagnostics:=true`. The launch file publishes static transforms; the
 standalone node does not.
+
+The launch file places the IMU origin at `(-0.004216, 0.005643, -0.002885)` m
+in the ToF RX frame. The laser frame is coincident with that frame. The FAST-LIO
+example uses the inverse transform for the default zero rotation. Its separate
+configuration is not updated automatically if the launch transform changes.
 
 The runtime `~/set_tof_mode` service uses `true` for point-cloud mode and
 `false` for raw mode. It confirms the firmware acknowledgment. Restart the

@@ -19,7 +19,7 @@ def generate_launch_description():
         DeclareLaunchArgument('tof_mode', default_value='pointcloud', description='pointcloud or raw'),
         DeclareLaunchArgument(
             'calibration_file', default_value='', description='Optional sensor calibration binary; empty uses USB'),
-        DeclareLaunchArgument('base_frame', default_value='mlio_link', description='ToF center frame'),
+        DeclareLaunchArgument('base_frame', default_value='mlio_link', description='ToF RX optical-axis frame'),
         DeclareLaunchArgument(
             'laser_frame', default_value='mlio_laser_link', description='ToF sensor frame'),
         DeclareLaunchArgument(
@@ -54,7 +54,7 @@ def generate_launch_description():
             executable='static_transform_publisher',
             name='mlio_imu_tf',
             arguments=[
-                '--x', '0', '--y', '0.005463', '--z', '0',
+                '--x', '-0.004216', '--y', '0.005643', '--z', '-0.002885',
                 '--roll', '0', '--pitch', '0', '--yaw', imu_yaw,
                 '--frame-id', base_frame, '--child-frame-id', imu_frame,
             ],
